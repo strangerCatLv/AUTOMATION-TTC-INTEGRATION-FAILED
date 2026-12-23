@@ -2,6 +2,7 @@ import datetime
 import json
 import logging
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,6 +28,8 @@ class Config:
     tenant_id: str
     report_interval: int
     cooldown_seconds: int
+    poll_interval: int
+    state_file: str
 
     telegram_bot_token: str
     telegram_chat_id: str
@@ -38,20 +41,24 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
+        # Default 30 menit (1800 detik)
         interval = int(
             os.getenv(
                 "REPORT_INTERVAL_SECONDS",
-                os.getenv("COOLDOWN_SECONDS", "600"),
+                os.getenv("COOLDOWN_SECONDS", "1800"),
             )
         )
+        cooldown = int(os.getenv("COOLDOWN_SECONDS", str(interval)))
         return cls(
             tb_url=os.environ["TB_URL"].strip().rstrip("/"),
             tb_user=os.environ["TB_USER"].strip(),
             tb_pass=os.environ["TB_PASS"],
             integration_id=os.environ["TB_INTEGRATION_ID"].strip(),
             tenant_id=os.environ["TB_TENANT_ID"].strip(),
-            report_interval=interval,
-            cooldown_seconds=int(os.getenv("COOLDOWN_SECONDS", str(interval))),
+            report_interval=max(1, interval),
+            cooldown_seconds=max(1, cooldown),
+            poll_interval=max(1, int(os.getenv("POLL_INTERVAL_SECONDS", "15"))),
+            state_file=os.getenv("STATE_FILE", "integration_alert_state.json").strip(),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
             wa_api_url=os.getenv("WA_API_URL", "").strip(),
@@ -66,6 +73,34 @@ def get_today_range_ms() -> Tuple[int, int]:
     start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     end_local = now_local.replace(hour=23, minute=59, second=59, microsecond=999000)
     return int(start_local.timestamp() * 1000), int(end_local.timestamp() * 1000)
+
+
+def load_state(state_file: str) -> Dict[str, Any]:
+    if not os.path.exists(state_file):
+        return {}
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("Failed to load state file %s: %s", state_file, exc)
+        return {}
+
+
+def save_state_atomic(state_file: str, state: Dict[str, Any]) -> None:
+    folder = os.path.dirname(os.path.abspath(state_file))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tb_int_state_", suffix=".json", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, state_file)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 class ThingsBoardClient:
@@ -244,36 +279,44 @@ def send_whatsapp(cfg: Config, text: str) -> None:
     logger.info("Sent WhatsApp alert from=%s to=%s", cfg.wa_sender, ",".join(targets))
 
 
-def dispatch_notifications(cfg: Config, event: Dict[str, Any], total_errors: int) -> None:
+def dispatch_notifications(cfg: Config, event: Dict[str, Any], total_errors: int) -> bool:
     text = build_alert_message(cfg, event, total_errors)
+    any_sent = False
     for channel_name, fn in [
         ("Telegram", lambda: send_telegram(cfg, text)),
         ("WhatsApp", lambda: send_whatsapp(cfg, text)),
     ]:
         try:
             fn()
+            any_sent = True
         except Exception as exc:
             logger.error("Failed to send %s notification: %s", channel_name, exc)
+    return any_sent
 
 
 def run_service(cfg: Config) -> None:
     client = ThingsBoardClient(cfg)
     client.login()
 
+    state = load_state(cfg.state_file)
+    last_sent_epoch = float(state.get("last_sent_epoch", 0.0) or 0.0)
+    min_gap = float(max(cfg.report_interval, cfg.cooldown_seconds))
+
     logger.info(
-        "Starting ThingsBoard error monitor (report_interval=%ss, tenant=%s)...",
+        "Starting ThingsBoard error monitor (interval=%ss, cooldown=%ss, tenant=%s, state=%s)...",
         cfg.report_interval,
+        cfg.cooldown_seconds,
         cfg.tenant_id,
+        cfg.state_file,
     )
 
     while True:
-        cycle_start = time.monotonic()
+        now_epoch = time.time()
         try:
             events, total_elements, has_next, start_ms, end_ms = client.get_integration_events(
                 page_size=10, page=0
             )
 
-            # Jika debug event kosong (data == [] dan totalElements == 0), tidak perlu kirim notif
             if not events and total_elements == 0:
                 print(f"[debug event] : empty (range={start_ms}..{end_ms}). Skipping notification.")
             else:
@@ -284,8 +327,26 @@ def run_service(cfg: Config) -> None:
                     latest_error = max(
                         error_events, key=lambda e: int(e.get("createdTime", 0))
                     )
-                    print(f"[total error] : {total_error}")
-                    dispatch_notifications(cfg, latest_error, total_error)
+                    latest_created_ms = int(latest_error.get("createdTime", 0))
+                    elapsed_since_last_sent = now_epoch - last_sent_epoch
+
+                    if last_sent_epoch == 0.0 or elapsed_since_last_sent >= min_gap:
+                        print(f"[total error] : {total_error}")
+                        if dispatch_notifications(cfg, latest_error, total_error):
+                            last_sent_epoch = now_epoch
+                            state = {
+                                "integration_id": cfg.integration_id,
+                                "last_sent_epoch": last_sent_epoch,
+                                "last_sent_iso": datetime.datetime.now().astimezone().isoformat(),
+                                "last_error_created_ms": latest_created_ms,
+                                "last_total_error": total_error,
+                            }
+                            save_state_atomic(cfg.state_file, state)
+                    else:
+                        remaining = int(min_gap - elapsed_since_last_sent)
+                        print(
+                            f"[total error] : {total_error} (cooldown active, next alert in {remaining}s)."
+                        )
                 else:
                     print(f"[total error] : 0 (range={start_ms}..{end_ms}). Skipping notification.")
 
@@ -294,9 +355,7 @@ def run_service(cfg: Config) -> None:
         except Exception as exc:
             logger.exception("Unexpected error in monitor loop: %s", exc)
 
-        elapsed = time.monotonic() - cycle_start
-        sleep_for = max(1.0, cfg.report_interval - elapsed)
-        time.sleep(sleep_for)
+        time.sleep(cfg.poll_interval)
 
 
 if __name__ == "__main__":
